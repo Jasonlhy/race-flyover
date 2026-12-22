@@ -12,16 +12,31 @@ BUILD=build
 SAVER="$BUILD/RaceFlyover.saver"
 IDENTITY=${1:-}
 PKG_SCRIPTS="$BUILD/pkg-scripts"
+PKG_ROOT="$BUILD/pkg-root"
+PKG_PLIST="$BUILD/pkg-components.plist"
 
 [[ -d "$SAVER" ]] || { echo "error: $SAVER not found — run ./build.sh first" >&2; exit 1; }
 
-rm -rf "$PKG_SCRIPTS"
-mkdir -p "$PKG_SCRIPTS"
+rm -rf "$PKG_SCRIPTS" "$PKG_ROOT" "$PKG_PLIST"
+mkdir -p "$PKG_SCRIPTS" "$PKG_ROOT"
+cp -R "$SAVER" "$PKG_ROOT/"
+# Prevent Installer.app from relocating the bundle over an older copy in
+# ~/Library/Screen Savers or a local build/ directory instead of /Library/Screen Savers.
+pkgbuild --analyze --root "$PKG_ROOT" "$PKG_PLIST"
+plutil -replace 0.BundleIsRelocatable -bool NO "$PKG_PLIST"
+
 cat > "$PKG_SCRIPTS/postinstall" <<'EOF'
 #!/bin/zsh
 set -e
-killall legacyScreenSaver WallpaperLegacyExtension WallpaperAgent 2>/dev/null || true
-osascript -e 'tell application "System Settings" to quit' 2>/dev/null || true
+CONSOLE_USER=$(stat -f%Su /dev/console 2>/dev/null || true)
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
+  USER_HOME=$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{$1=""; sub(/^ /, ""); print}' || true)
+  if [[ -n "$USER_HOME" && -d "$USER_HOME/Library/Screen Savers/RaceFlyover.saver" ]]; then
+    rm -rf "$USER_HOME/Library/Screen Savers/RaceFlyover.saver"
+  fi
+  killall -u "$CONSOLE_USER" cfprefsd 2>/dev/null || true
+fi
+killall legacyScreenSaver legacyScreenSaver-x86_64 WallpaperLegacyExtension WallpaperAgent "System Settings" 2>/dev/null || true
 exit 0
 EOF
 chmod 755 "$PKG_SCRIPTS/postinstall"
@@ -37,7 +52,8 @@ PKG_VERSION="${PKG_VERSION%%-*}"
 PKG="$BUILD/RaceFlyover-$VERSION.pkg"
 rm -f "$PKG"
 
-args=(--component "$SAVER"
+args=(--root "$PKG_ROOT"
+      --component-plist "$PKG_PLIST"
       --install-location "/Library/Screen Savers"
       --identifier com.raceflyover.RaceFlyover
       --version "$PKG_VERSION"
