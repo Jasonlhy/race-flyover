@@ -271,11 +271,25 @@ final class Settings {
     init() {
         let id = Bundle(for: Settings.self).bundleIdentifier ?? "com.raceflyover.saver"
         defaults = ScreenSaverDefaults(forModuleWithName: id) ?? .standard
+        defaults.synchronize()
+        var dirty = false
         // Races imported from GPX in earlier versions: no longer supported.
         if defaults.object(forKey: "importedCourses") != nil {
             defaults.removeObject(forKey: "importedCourses")
-            defaults.synchronize()
+            dirty = true
         }
+        // Earlier builds defaulted to Midnight and wrote it to preferences whenever
+        // Options was opened. Migrate saved Midnight once to Apple Maps Satellite + labels;
+        // if the user chooses Midnight again afterward, keep their choice.
+        let migratedKey = "defaultStyleMigratedToSatellite"
+        if !defaults.bool(forKey: migratedKey) {
+            if defaults.string(forKey: "style") == VisualStyle.midnight.rawValue {
+                defaults.set(VisualStyle.satellite.rawValue, forKey: "style")
+            }
+            defaults.set(true, forKey: migratedKey)
+            dirty = true
+        }
+        if dirty { defaults.synchronize() }
     }
 
     /// Flushes cached preferences so edits saved in System Settings are seen by
