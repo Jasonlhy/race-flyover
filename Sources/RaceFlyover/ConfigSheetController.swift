@@ -66,6 +66,7 @@ final class ConfigSheetController: NSObject {
 
     /// Refreshes the controls from saved settings before each presentation.
     func prepare() {
+        settings.reload()
         original = settings.config
         config = original
         load()
@@ -685,7 +686,7 @@ final class ConfigSheetController: NSObject {
         config.camera = CameraMode.allCases[max(0, cameraControl.selectedSegment)]
         config.tiltDegrees = tiltSlider.doubleValue.rounded()
         config.zoom = zoomSlider.doubleValue
-        config.style = VisualStyle(rawValue: stylePopup.selectedItem?.representedObject as? String ?? "") ?? .midnight
+        config.style = VisualStyle(rawValue: stylePopup.selectedItem?.representedObject as? String ?? "") ?? Config().style
         config.exaggeration = exaggerationSlider.doubleValue.rounded()
         config.units = unitsControl.selectedSegment == 1 ? .mi : .km
         config.hud = HUDMode(rawValue: hudPopup.selectedItem?.representedObject as? String ?? "") ?? .full

@@ -1,5 +1,6 @@
 import AppKit
 import MapKit
+import os
 import QuartzCore
 import simd
 
@@ -12,11 +13,15 @@ final class AppleMapTiles {
 
     private let images = NSCache<NSString, CGImage>()
     private var inflight = Set<String>()
+    private var activeSnapshotters: [String: MKMapSnapshotter] = [:]
+    private var waiters: [String: [(CGImage) -> Void]] = [:]
     private var queue: [(key: String, start: () -> Void)] = []
+    private var wantedByOwner: [ObjectIdentifier: Set<String>] = [:]
     private let maxConcurrent = 4
     private let diskDir: URL?
     private(set) var loadedCount = 0
     private(set) var failedCount = 0
+    private(set) var consecutiveFailures = 0
     var pendingCount: Int { inflight.count + queue.count }
 
     private init() {
@@ -28,26 +33,61 @@ final class AppleMapTiles {
 
     static func cacheKey(style: VisualStyle, z: Int, x: Int, y: Int) -> String { "\(style.rawValue)-\(z)-\(x)-\(y)" }
 
+    /// Clears the consecutive-failure streak so a new run or course can retry
+    /// after a transient network outage (e.g. Wi-Fi reconnecting on wake).
+    func resetFailures() {
+        consecutiveFailures = 0
+    }
+
     /// Returns the image if ready; otherwise queues a snapshot (nearest first,
     /// as callers ask in priority order) and calls `ready` when it arrives.
     func image(style: VisualStyle, z: Int, x: Int, y: Int, ready: @escaping (CGImage) -> Void) -> CGImage? {
+        guard z >= 0, z <= 20 else { return nil }
+        let limit = 1 << z
+        guard x >= 0, x < limit, y >= 0, y < limit else { return nil }
         let key = Self.cacheKey(style: style, z: z, x: x, y: y)
-        if let img = images.object(forKey: key as NSString) { return img }
+        if let img = images.object(forKey: key as NSString) {
+            consecutiveFailures = 0
+            return img
+        }
         if let url = diskDir?.appendingPathComponent(key + ".png"),
            let src = CGImageSourceCreateWithURL(url as CFURL, nil),
            let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
             images.setObject(img, forKey: key as NSString)
+            loadedCount += 1
+            consecutiveFailures = 0
             return img
         }
+        waiters[key, default: []].append(ready)
         guard !inflight.contains(key), !queue.contains(where: { $0.key == key }) else { return nil }
-        queue.append((key, { [weak self] in self?.snapshot(key: key, style: style, z: z, x: x, y: y, ready: ready) }))
+        queue.append((key, { [weak self] in self?.snapshot(key: key, style: style, z: z, x: x, y: y) }))
         pump()
         return nil
     }
 
-    /// Drops queued requests that are no longer needed (camera moved on).
-    func retainOnly(_ keys: Set<String>) {
-        queue.removeAll { !keys.contains($0.key) }
+    /// Drops queued requests that no active view needs any more.
+    func retainOnly(_ keys: Set<String>, for owner: ObjectIdentifier) {
+        wantedByOwner[owner] = keys
+        pruneQueue()
+    }
+
+    func releaseOwner(_ owner: ObjectIdentifier) {
+        wantedByOwner.removeValue(forKey: owner)
+        pruneQueue()
+    }
+
+    private func pruneQueue() {
+        let wanted = wantedByOwner.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+        var kept: [(key: String, start: () -> Void)] = []
+        kept.reserveCapacity(queue.count)
+        for item in queue {
+            if wanted.contains(item.key) {
+                kept.append(item)
+            } else if !inflight.contains(item.key) {
+                waiters.removeValue(forKey: item.key)
+            }
+        }
+        queue = kept
     }
 
     private func pump() {
@@ -58,7 +98,7 @@ final class AppleMapTiles {
         }
     }
 
-    private func snapshot(key: String, style: VisualStyle, z: Int, x: Int, y: Int, ready: @escaping (CGImage) -> Void) {
+    private func snapshot(key: String, style: VisualStyle, z: Int, x: Int, y: Int) {
         let world = MKMapSize.world.width
         let size = world / Double(1 << z)
         let options = MKMapSnapshotter.Options()
@@ -66,7 +106,9 @@ final class AppleMapTiles {
         options.size = NSSize(width: 512, height: 512)
         options.preferredConfiguration = Self.configuration(for: style)
         options.appearance = NSAppearance(named: style == .mapLight ? .aqua : .darkAqua)
-        MKMapSnapshotter(options: options).start(with: .global(qos: .userInitiated)) { [weak self] snap, error in
+        let snapshotter = MKMapSnapshotter(options: options)
+        activeSnapshotters[key] = snapshotter
+        snapshotter.start(with: .global(qos: .userInitiated)) { [weak self] snap, error in
             var image: CGImage?
             if let snap {
                 var rect = CGRect(origin: .zero, size: snap.image.size)
@@ -79,14 +121,27 @@ final class AppleMapTiles {
             }
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.activeSnapshotters.removeValue(forKey: key)
                 self.inflight.remove(key)
+                let callbacks = self.waiters.removeValue(forKey: key) ?? []
                 if let image {
+                    let first = self.loadedCount == 0
                     self.images.setObject(image, forKey: key as NSString)
                     self.loadedCount += 1
-                    ready(image)
+                    self.consecutiveFailures = 0
+                    if first {
+                        MapFlyoverView.log.notice("Apple Maps snapshot tiles loaded (first tile \(key, privacy: .public))")
+                    }
+                    for ready in callbacks { ready(image) }
                 } else {
                     self.failedCount += 1
-                    if let error { NSLog("RaceFlyover: Apple Maps snapshot failed: %@", error.localizedDescription) }
+                    self.consecutiveFailures += 1
+                    if let error {
+                        let ns = error as NSError
+                        MapFlyoverView.log.error("Apple Maps snapshot failed (\(key, privacy: .public)): \(ns.domain, privacy: .public) \(ns.code, privacy: .public) — \(error.localizedDescription, privacy: .public)")
+                    } else {
+                        MapFlyoverView.log.error("Apple Maps snapshot produced no image (\(key, privacy: .public))")
+                    }
                 }
                 self.pump()
             }
@@ -122,6 +177,8 @@ final class TileGroundView: NSView {
             guard style != oldValue else { return }
             tiles.values.forEach { $0.removeFromSuperlayer() }
             tiles.removeAll()
+            lastRects.removeAll()
+            layer?.backgroundColor = Theme.forStyle(style).ground.cgColor
         }
     }
     /// Called if Apple Maps keeps failing to produce imagery (e.g. offline).
@@ -133,7 +190,7 @@ final class TileGroundView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.07, blue: 0.09, alpha: 1).cgColor
+        layer?.backgroundColor = Theme.forStyle(style).ground.cgColor
         layer?.masksToBounds = true
         // Coarse → fine.
         for _ in 0..<3 {
@@ -145,6 +202,11 @@ final class TileGroundView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { AppleMapTiles.shared.releaseOwner(ObjectIdentifier(self)) }
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -176,7 +238,7 @@ final class TileGroundView: NSView {
     func update(camera: CameraState, course: Course) {
         let size = bounds.size
         guard size.width > 10, size.height > 10 else { return }
-        if AppleMapTiles.shared.failedCount >= 6 && AppleMapTiles.shared.loadedCount == 0 {
+        if AppleMapTiles.shared.consecutiveFailures >= 6 && AppleMapTiles.shared.loadedCount == 0 {
             onFailure?()
             return
         }
@@ -207,17 +269,20 @@ final class TileGroundView: NSView {
         // Fine level first so its snapshots are queued ahead of coarser ones.
         for step in plan {
             let z = step.z
-            let n = Double(1 << z)
+            let limit = 1 << z
+            let n = Double(limit)
             let (latA, lonA) = course.coordinate(x: target.x - step.radius, y: target.y - step.radius)
             let (latB, lonB) = course.coordinate(x: target.x + step.radius, y: target.y + step.radius)
-            let x0 = Int(floor(Self.tileX(lonA, n))), x1 = Int(floor(Self.tileX(lonB, n)))
-            let y0 = Int(floor(Self.tileY(latB, n))), y1 = Int(floor(Self.tileY(latA, n)))
-            guard x1 - x0 < 24, y1 - y0 < 24 else { continue }
+            let x0 = max(0, Int(floor(Self.tileX(lonA, n)))), x1 = min(limit - 1, Int(floor(Self.tileX(lonB, n))))
+            let y0 = max(0, Int(floor(Self.tileY(latB, n)))), y1 = min(limit - 1, Int(floor(Self.tileY(latA, n))))
+            guard x0 <= x1, y0 <= y1, x1 - x0 < 24, y1 - y0 < 24 else { continue }
             var candidates: [(Key, Double, CATransform3D, (x: Double, y: Double, w: Double, h: Double))] = []
             // Squares that reach behind the camera are split into their quarters
             // (more detailed snapshots) so the foreground has no holes.
             func consider(_ z: Int, _ tx: Int, _ ty: Int, splitsLeft: Int) {
-                let n = Double(1 << z)
+                let limit = 1 << z
+                guard tx >= 0, tx < limit, ty >= 0, ty < limit else { return }
+                let n = Double(limit)
                 let w = course.local(lat: Self.lat(Double(ty + 1), n), lon: Self.lon(Double(tx), n))
                 let e = course.local(lat: Self.lat(Double(ty), n), lon: Self.lon(Double(tx + 1), n))
                 let rect = (x: w.x, y: w.y, w: e.x - w.x, h: e.y - w.y)
@@ -255,7 +320,7 @@ final class TileGroundView: NSView {
             lastRects[key] = nil
         }
         CATransaction.commit()
-        AppleMapTiles.shared.retainOnly(wantedKeys)
+        AppleMapTiles.shared.retainOnly(wantedKeys, for: ObjectIdentifier(self))
     }
 
     private func makeTile(_ key: Key, level: Int) -> CALayer {
@@ -302,17 +367,19 @@ final class TileGroundView: NSView {
             || pts.allSatisfy({ $0.y < 0 }) || pts.allSatisfy({ $0.y > H }) { return .offScreen }
 
         // Screen (unflipped) = (gX·v, gY·v) / (gW·v), with v = p - eye in world space.
+        // Normalize by w0 = gW·v0 so m44 == 1 and matrix entries stay well-conditioned in float32.
         let f = proj.forward, r = proj.right, u = proj.up
         let gX = proj.cx * f + proj.focal * r
         let gY = (H - proj.cy) * f + proj.focal * u
         let gW = f
         let v0 = SIMD3(ox, oy, 0) - proj.eye
+        let invW = 1.0 / simd_dot(gW, v0)
         var m = CATransform3DIdentity
-        m.m11 = CGFloat(w * gX.x); m.m12 = CGFloat(w * gY.x); m.m13 = 0; m.m14 = CGFloat(w * gW.x)
-        m.m21 = CGFloat(h * gX.y); m.m22 = CGFloat(h * gY.y); m.m23 = 0; m.m24 = CGFloat(h * gW.y)
+        m.m11 = CGFloat(w * gX.x * invW); m.m12 = CGFloat(w * gY.x * invW); m.m13 = 0; m.m14 = CGFloat(w * gW.x * invW)
+        m.m21 = CGFloat(h * gX.y * invW); m.m22 = CGFloat(h * gY.y * invW); m.m23 = 0; m.m24 = CGFloat(h * gW.y * invW)
         m.m31 = 0; m.m32 = 0; m.m33 = 1; m.m34 = 0
-        m.m41 = CGFloat(simd_dot(gX, v0)); m.m42 = CGFloat(simd_dot(gY, v0)); m.m43 = 0
-        m.m44 = CGFloat(simd_dot(gW, v0))
+        m.m41 = CGFloat(simd_dot(gX, v0) * invW); m.m42 = CGFloat(simd_dot(gY, v0) * invW); m.m43 = 0
+        m.m44 = 1
         return .visible(m)
     }
 

@@ -45,9 +45,13 @@ public final class RaceFlyoverView: ScreenSaverView {
     private var flatForced = false
     /// Times the live map has been tried again after falling back (at a new course).
     private var liveRetries = 0
+    /// Times flat Apple Maps tiles have been tried again after falling back.
+    private var mapRetries = 0
     private var lastCourseID: String?
     /// Set if Apple Maps couldn't produce imagery at all; map styles then use Midnight.
     private var mapFailed = false
+    /// Last logged rendering mode, to avoid repeating the same diagnostic line.
+    private var loggedContentMode: String?
     /// Used by the preview app.
     var paused = false
 
@@ -109,6 +113,11 @@ public final class RaceFlyoverView: ScreenSaverView {
 
     private func applyConfig() {
         Draw.typeface = config.typeface
+        if mapFailed {
+            mapFailed = false
+            mapRetries = 0
+            AppleMapTiles.shared.resetFailures()
+        }
         let playlist = CourseLibrary.playlist(for: config.selection, settings: settings)
         if let engine {
             engine.update(playlist: playlist, config: config)
@@ -136,6 +145,18 @@ public final class RaceFlyoverView: ScreenSaverView {
 
     // MARK: - Content
 
+    /// macOS runs third-party .saver bundles inside legacyScreenSaver (or its
+    /// Rosetta / Wallpaper legacy variants), where live MKMapView surfaces can
+    /// report loaded without compositing imagery.
+    private static let isLegacyScreenSaverHost: Bool = {
+        let name = ProcessInfo.processInfo.processName
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        return name.hasPrefix("legacyScreenSaver")
+            || name == "WallpaperLegacyExtension"
+            || bundleID.contains("legacyScreenSaver")
+            || bundleID.contains("WallpaperLegacyExtension")
+    }()
+
     /// Map styles use Apple Maps except in the tiny System Settings thumbnail,
     /// which shows the Midnight look instead.
     private var wantsMap: Bool {
@@ -144,7 +165,7 @@ public final class RaceFlyoverView: ScreenSaverView {
     /// legacyScreenSaver can report a fully loaded map while compositing no imagery.
     /// Offscreen snapshots don't depend on the host window's Metal surface or visibility.
     private var wantsLive: Bool {
-        wantsMap && !liveFailed && ProcessInfo.processInfo.processName != "legacyScreenSaver"
+        wantsMap && !liveFailed && !Self.isLegacyScreenSaverHost
     }
     private var wantsTiles: Bool { wantsMap && !wantsLive }
 
@@ -197,12 +218,14 @@ public final class RaceFlyoverView: ScreenSaverView {
                 let v = TileGroundView(frame: bounds)
                 v.autoresizingMask = [.width, .height]
                 v.onFailure = { [weak self] in
+                    MapFlyoverView.log.error("flat Apple Maps tiles failed; falling back to Midnight")
                     self?.mapFailed = true
                     self?.installContent()
                 }
                 addSubview(v, positioned: .below, relativeTo: stylized)
                 tileGround = v
             }
+            if tileGround?.frame != bounds { tileGround?.frame = bounds }
             tileGround?.style = config.style
         } else {
             tileGround?.removeFromSuperview()
@@ -210,12 +233,19 @@ public final class RaceFlyoverView: ScreenSaverView {
         }
         let theme = Theme.forStyle(config.style.usesTiles && !wantsMap ? .midnight : config.style)
             .with(pin: config.pinColor, trail: config.trailColor)
+        let mode = wantsLive ? "live" : (wantsTiles ? "tiles" : "stylized")
+        let modeKey = "\(mode)|\(config.style.rawValue)|\(mapFailed)|\(window != nil)|\(bounds.width > 200)"
+        if modeKey != loggedContentMode {
+            loggedContentMode = modeKey
+            MapFlyoverView.log.notice("view #\(self.serial, privacy: .public) content=\(mode, privacy: .public) style=\(self.config.style.rawValue, privacy: .public) host=\(ProcessInfo.processInfo.processName, privacy: .public) legacyHost=\(Self.isLegacyScreenSaverHost, privacy: .public) preview=\(self.isPreview, privacy: .public) bounds=\(Int(self.bounds.width), privacy: .public)x\(Int(self.bounds.height), privacy: .public) mapFailed=\(self.mapFailed, privacy: .public)")
+        }
         stylized.engine = engine
         stylized.theme = theme
         stylized.tileMode = wantsTiles
         stylized.attribution = tileGround?.attribution
         stylized.isThumbnail = isPreview
         stylized.glassPin = config.pinStyle.usesGlass
+        if !wantsLive { stylized.needsDisplay = true }
         hud.engine = engine
         hud.area = isPreview ? nil : areaNamer
         hud.theme = theme
@@ -225,6 +255,13 @@ public final class RaceFlyoverView: ScreenSaverView {
         glassLayer.isHidden = !config.panels.usesGlass || isPreview
         // Glass follows the chosen look (light glass on light maps), not the system's appearance.
         glassLayer.appearance = NSAppearance(named: theme.isLight ? .aqua : .darkAqua)
+    }
+
+    private func syncMapContentIfNeeded() {
+        guard config.style.usesTiles else { return }
+        if (liveMap != nil) != wantsLive || (tileGround != nil) != wantsTiles {
+            installContent()
+        }
     }
 
     private func tearDownLiveMap() {
@@ -283,7 +320,12 @@ public final class RaceFlyoverView: ScreenSaverView {
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         // The host sometimes creates the view at 0×0 and resizes it later.
-        if config.style.usesTiles && (liveMap == nil) == wantsLive { installContent() }
+        syncMapContentIfNeeded()
+    }
+
+    public override func layout() {
+        super.layout()
+        syncMapContentIfNeeded()
     }
 
     // MARK: - Animation
@@ -299,10 +341,18 @@ public final class RaceFlyoverView: ScreenSaverView {
         startLink()
         // Settings may have changed in another process (System Settings) since
         // this instance was created.
+        settings.reload()
+        if mapFailed {
+            mapFailed = false
+            mapRetries = 0
+            AppleMapTiles.shared.resetFailures()
+        }
         let latest = settings.config
         if !hasOverrides && latest != config {
             config = latest
             applyConfig()
+        } else {
+            syncMapContentIfNeeded()
         }
     }
 
@@ -360,7 +410,7 @@ public final class RaceFlyoverView: ScreenSaverView {
             let held = max(0, introTime - FlyoverEngine.introDuration)
             MapFlyoverView.log.notice("\(engine.course.id, privacy: .public): run started after waiting \(String(format: "%.1f", held), privacy: .public) s for the scene to load (ready=\(engine.sceneReady, privacy: .public); map: \(self.liveMap?.loadState ?? "none", privacy: .public); landmarks=\(LandmarkStore.shared.isResolved(engine.course), privacy: .public))")
         }
-        retryLiveMapIfNewCourse()
+        retryMapIfNewCourse()
         if let leader = leader, let lead = leader.engine, let engine {
             engine.sync(to: lead, lag: time - leader.lastTick)
         }
@@ -370,16 +420,28 @@ public final class RaceFlyoverView: ScreenSaverView {
         stats.reportIfDue(label: "view#\(serial) [\(screen)\(leader == nil ? "" : ", following #\(leader!.serial)")] \(config.style.rawValue)\(config.map3D ? "" : "-flat") \(Int(targetFPS))fps-target \(Int(bounds.width))x\(Int(bounds.height))")
     }
 
-    /// After falling back to flat imagery, give the 3D map another go when the
-    /// next course starts (the problem is often passing), a few times at most.
-    private func retryLiveMapIfNewCourse() {
+    /// After falling back, give Apple Maps another go when the next course
+    /// starts (the problem is often passing, e.g. Wi-Fi reconnecting on wake),
+    /// a few times at most.
+    private func retryMapIfNewCourse() {
         let id = engine?.course.id
         defer { lastCourseID = id }
-        guard id != lastCourseID, lastCourseID != nil, liveFailed, !flatForced, liveRetries < 3 else { return }
-        liveRetries += 1
-        liveFailed = false
-        MapFlyoverView.log.notice("new course: trying the live 3D map again (retry \(self.liveRetries, privacy: .public))")
-        installContent()
+        guard id != lastCourseID, lastCourseID != nil else { return }
+        var changed = false
+        if liveFailed, !flatForced, !Self.isLegacyScreenSaverHost, liveRetries < 3 {
+            liveRetries += 1
+            liveFailed = false
+            MapFlyoverView.log.notice("new course: trying the live 3D map again (retry \(self.liveRetries, privacy: .public))")
+            changed = true
+        }
+        if mapFailed, mapRetries < 3 {
+            mapRetries += 1
+            mapFailed = false
+            AppleMapTiles.shared.resetFailures()
+            MapFlyoverView.log.notice("new course: trying Apple Maps tiles again (retry \(self.mapRetries, privacy: .public))")
+            changed = true
+        }
+        if changed { installContent() }
     }
 
     /// When the option is on: a steady 30 fps looks smoother than an uneven 40,

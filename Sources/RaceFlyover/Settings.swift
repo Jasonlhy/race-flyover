@@ -237,7 +237,7 @@ struct Config: Equatable {
     var autoTilt = true               // dynamic tilt: top-down on long straights, low through bends
     var adaptiveFPS = false           // drop from 60 to a steady 30 fps if 60 can't be kept up
     var zoom = 0.42                   // 0 = street level, 1 = whole city
-    var style = VisualStyle.midnight
+    var style = VisualStyle.satellite
     var exaggeration = 4.0            // elevation multiplier for stylized styles
     var units = Units.km
     var hud = HUDMode.full
@@ -276,6 +276,12 @@ final class Settings {
             defaults.removeObject(forKey: "importedCourses")
             defaults.synchronize()
         }
+    }
+
+    /// Flushes cached preferences so edits saved in System Settings are seen by
+    /// a long-lived legacyScreenSaver process.
+    func reload() {
+        defaults.synchronize()
     }
 
     /// The easter egg in Options (five clicks on the version number): shows the

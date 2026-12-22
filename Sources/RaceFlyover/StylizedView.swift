@@ -92,7 +92,12 @@ final class StylizedView: NSView {
     var isThumbnail = false
     /// Map imagery is drawn underneath by `TileGroundView`: leave the ground
     /// transparent, keep the route flat on it, and credit the imagery.
-    var tileMode = false
+    var tileMode = false {
+        didSet {
+            layer?.isOpaque = !tileMode
+            if tileMode { layer?.backgroundColor = nil }
+        }
+    }
     var attribution: String?
     /// Draws the pin as a see-through glass puck instead of the solid one.
     var glassPin = false
@@ -113,6 +118,7 @@ final class StylizedView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        layer?.isOpaque = !tileMode
         layerContentsRedrawPolicy = .onSetNeedsDisplay
     }
 
@@ -150,6 +156,7 @@ final class StylizedView: NSView {
 
     private func drawScene() {
         guard let engine, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        if layer?.isOpaque != !tileMode { layer?.isOpaque = !tileMode }
         let size = bounds.size
         let course = engine.course
         let config = engine.config
